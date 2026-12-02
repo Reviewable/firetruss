@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, mock, test} from 'node:test';
 import assert from 'node:assert/strict';
+import Vue from 'vue';
 
 import Tree, {
   checkUpdateHasOnlyDescendantsWithNoOverlap, relativizePaths, toFirebaseJson
@@ -121,6 +122,54 @@ test('plantValue', () => {
   assert.deepEqual(toFirebaseJson(tree.root), {foo: {bar: 'x'}});
   tree._plantValue('/foo', 'foo', {bar: {qux: 'y'}}, tree.root, false, false, false, []);
   assert.deepEqual(toFirebaseJson(tree.root), {foo: {bar: {qux: 'y'}}});
+});
+
+test('report a skipped observer before installing a Firebase write guard', () => {
+  const tree = context.tree;
+  const receive = value => tree._integrateSnapshot({
+    path: '/response', key: 'response', exists: true, value
+  });
+  const expectUnbound = (value, observingNewObjects) => {
+    assert.throws(() => receive(value), {
+      message: 'Unbound property at /response: _lease',
+      extra: {firetrussBinding: {
+        afterVueSet: true, dataObserved: false, parentDataObserved: true,
+        observingNewObjects, propertyExists: true, hasGetter: false, hasSetter: false
+      }}
+    });
+    assert.ok(!Object.hasOwn(tree.root.response, '_lease'));
+  };
+
+  // Vue pauses observation while evaluating a child component's prop default.
+  const parent = new Vue();
+  const Child = Vue.extend({props: {label: {type: String, default() {
+    receive({});
+    expectUnbound({_lease: 1}, false);
+    return 'ready';
+  }}}});
+  const child = new Child({parent});
+  try {
+    assert.equal(child.label, 'ready');
+    expectUnbound({_lease: {expiry: 123}}, true);
+  } finally {
+    child.$destroy();
+    parent.$destroy();
+  }
+});
+
+test('preserve an existing unbound property when reporting the conflict', () => {
+  const tree = context.tree;
+  tree.root.existing = 7;
+  assert.throws(() => tree._integrateSnapshot({
+    path: '/existing', key: 'existing', exists: true, value: 8
+  }), {
+    message: 'Unbound property at /: existing',
+    extra: {firetrussBinding: {
+      afterVueSet: false, dataObserved: true, parentDataObserved: false,
+      observingNewObjects: true, propertyExists: true, hasGetter: false, hasSetter: false
+    }}
+  });
+  assert.equal(tree.root.existing, 7);
 });
 
 test('prune', () => {

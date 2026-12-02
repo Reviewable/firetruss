@@ -3547,9 +3547,7 @@
               `${object.$path}: ${key}`);
           }
         }
-        if (!descriptor.get || !descriptor.set) {
-          throw new Error(`Unbound property at ${object.$path}: ${key}`);
-        }
+        checkFirebasePropertyBinding(object, data, key, descriptor, false);
       } else if (key in data) {
         throw new Error(
           `Key conflict between Firebase and inherited property at ${object.$path}: ${key}`);
@@ -3576,6 +3574,7 @@
       } else {
         Vue__default.default.set(data, key, value);
         descriptor = Object.getOwnPropertyDescriptor(data, key);
+        checkFirebasePropertyBinding(object, data, key, descriptor, true);
         Object.defineProperty(data, key, {
           get: descriptor.get, set: this._overwriteFirebaseProperty.bind(this, descriptor, key),
           configurable: true, enumerable: !hidden
@@ -3605,6 +3604,27 @@
     }
   }
 
+
+  // Vue.set falls back to a plain assignment when the containing object isn't observed.
+  function checkFirebasePropertyBinding(object, data, key, descriptor, afterVueSet) {
+    if (descriptor && descriptor.get && descriptor.set) return;
+    if (afterVueSet && descriptor && descriptor.configurable && Object.hasOwn(descriptor, 'value')) {
+      // This key was absent before Vue.set. Don't leave a writable Firebase field behind.
+      delete data[key];
+    }
+    // Probe on the error path only. A model may have missed observation earlier, or Vue may
+    // still be skipping observation of new objects right now.
+    const probe = {};
+    Vue__default.default.util.defineReactive({}, 'child', probe);
+    const error = new Error(`Unbound property at ${object.$path}: ${key}`);
+    error.extra = {firetrussBinding: {
+      afterVueSet, dataObserved: !!data.__ob__,
+      parentDataObserved: !!(object.$parent && object.$parent.$data.__ob__),
+      observingNewObjects: !!probe.__ob__, propertyExists: !!descriptor,
+      hasGetter: !!(descriptor && descriptor.get), hasSetter: !!(descriptor && descriptor.set)
+    }};
+    throw error;
+  }
 
   function checkUpdateHasOnlyDescendantsWithNoOverlap(rootPath, values) {
     // First, check all paths for correctness and absolutize them, since there could be a mix of
