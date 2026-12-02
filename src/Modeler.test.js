@@ -121,12 +121,14 @@ function testModelInheritanceMountOrder(orderName, makeMounts, explicitBaseMount
       context.truss, context.rootUrl, context.bridge, context.dispatcher);
     try {
       tree.init(makeMounts(TopLocator, Locator));
-      const topLocator = tree._createObject('/top-locators/top-review', tree.root);
-      tree._fixObject(topLocator);
-      tree._completeCreateObject(topLocator);
-      const locator = tree._createObject('/locators/review-1/locator-1', tree.root);
-      tree._fixObject(locator);
-      tree._completeCreateObject(locator);
+      tree._integrateSnapshot({
+        path: '/top-locators/top-review', key: 'top-review', exists: true, value: {}
+      });
+      tree._integrateSnapshot({
+        path: '/locators/review-1/locator-1', key: 'locator-1', exists: true, value: {}
+      });
+      const topLocator = tree.getObject('/top-locators/top-review');
+      const locator = tree.getObject('/locators/review-1/locator-1');
 
       assert.equal(topLocator.constructor, TopLocator);
       assert.equal(topLocator.$reviewKey, 'top-review');

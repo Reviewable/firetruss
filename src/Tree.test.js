@@ -124,37 +124,124 @@ test('plantValue', () => {
   assert.deepEqual(toFirebaseJson(tree.root), {foo: {bar: {qux: 'y'}}});
 });
 
-test('report a skipped observer before installing a Firebase write guard', () => {
+// Vue calls a child prop's default while observation is paused. Let Vue return normally
+// before rethrowing a failure so its observation flag is restored for the next snapshot.
+function inChildPropDefault(callback) {
+  let error;
+  const parent = new Vue();
+  const Child = Vue.extend({props: {
+    label: {type: String, default() {
+      try {callback();} catch (e) {error = e;}
+      return 'ready';
+    }}
+  }});
+  const child = new Child({parent});
+  child.$destroy();
+  parent.$destroy();
+  if (error) throw error;
+}
+
+test('reject an unobserved model on attachment and retry after observation resumes', () => {
   const tree = context.tree;
   const receive = value => tree._integrateSnapshot({
     path: '/response', key: 'response', exists: true, value
   });
-  const expectUnbound = (value, observingNewObjects) => {
-    assert.throws(() => receive(value), {
-      message: 'Unbound property at /response: _lease',
-      extra: {firetrussBinding: {
-        afterVueSet: true, dataObserved: false, parentDataObserved: true,
-        observingNewObjects, propertyExists: true, hasGetter: false, hasSetter: false
-      }}
-    });
-    assert.ok(!Object.hasOwn(tree.root.response, '_lease'));
+  const expected = {
+    message: 'Unobserved model at /response',
+    extra: {firetrussBinding: {
+      modelObserved: false, dataObserved: false, parentDataObserved: true,
+      observingNewObjects: false
+    }}
   };
 
-  // Vue pauses observation while evaluating a child component's prop default.
-  const parent = new Vue();
-  const Child = Vue.extend({props: {label: {type: String, default() {
-    receive({});
-    expectUnbound({_lease: 1}, false);
-    return 'ready';
-  }}}});
-  const child = new Child({parent});
+  assert.throws(() => inChildPropDefault(() => receive({})), expected);
+  assert.ok(!Object.hasOwn(tree.root, 'response'));
+
+  receive('pending');
+  const binding = Object.getOwnPropertyDescriptor(tree.root, 'response');
+  assert.throws(() => inChildPropDefault(() => receive({_lease: {expiry: 1}})), expected);
+  assert.equal(tree.root.response, 'pending');
+  assert.deepEqual(Object.getOwnPropertyDescriptor(tree.root, 'response'), binding);
+
+  receive({_lease: {expiry: 2}});
+  assert.equal(tree.root.response._lease.expiry, 2);
+});
+
+test('reject an unobserved root and create a fresh one on the next access', () => {
+  const tree = new Tree(context.truss, context.rootUrl, context.bridge, context.dispatcher);
   try {
-    assert.equal(child.label, 'ready');
-    expectUnbound({_lease: {expiry: 123}}, true);
+    assert.throws(() => inChildPropDefault(() => tree.root), {
+      message: 'Unobserved model at /',
+      extra: {firetrussBinding: {
+        modelObserved: false, dataObserved: false, parentDataObserved: true,
+        observingNewObjects: false
+      }}
+    });
+    assert.equal(tree._vue.$data.$root, undefined);
+    assert.equal(tree.root.__ob__.value, tree.root);
   } finally {
-    child.$destroy();
-    parent.$destroy();
+    tree.destroy();
   }
+});
+
+test('require an observer on the separate Firebase data of an already observed model', () => {
+  let earlyModel;
+  let created = 0;
+  class Bucket {
+    static get $trussMount() {return {path: '/bucket', keysUnsafe: true, placeholder: false};}
+    constructor() {if (earlyModel) return earlyModel;}
+    created() {created++;}
+  }
+  const tree = new Tree(context.truss, context.rootUrl, context.bridge, context.dispatcher);
+  tree.init([Bucket]);
+  const vm = new Vue({data: {model: new Bucket()}});
+  earlyModel = vm.model;
+  const receive = () => tree._integrateSnapshot({
+    path: '/bucket', key: 'bucket', exists: true, value: {count: 42}
+  });
+  try {
+    assert.throws(() => inChildPropDefault(receive), {
+      message: 'Unobserved model data at /bucket',
+      extra: {firetrussBinding: {
+        modelObserved: true, dataObserved: false, parentDataObserved: true,
+        observingNewObjects: false
+      }}
+    });
+    assert.ok(!Object.hasOwn(tree.root, 'bucket'));
+    assert.equal(earlyModel.$destroyed, true);
+    assert.equal(created, 0);
+    earlyModel = undefined;
+    receive();
+    assert.equal(tree.root.bucket.$data.count, 42);
+    assert.equal(created, 1);
+  } finally {
+    vm.$destroy();
+    tree.destroy();
+  }
+});
+
+test('detect a refused Firebase property even when its model is observed', () => {
+  const tree = context.tree;
+  const receive = value => tree._integrateSnapshot({
+    path: '/response', key: 'response', exists: true, value
+  });
+  receive({});
+  // Vue refuses to add new keys to an active component's root data object.
+  const vm = new Vue({data: tree.root.response});
+  try {
+    assert.throws(() => receive({count: 42}), {
+      message: 'Unbound property at /response: count',
+      extra: {firetrussBinding: {
+        afterVueSet: true, dataObserved: true, parentDataObserved: true, observingNewObjects: true,
+        propertyExists: false, hasGetter: false, hasSetter: false
+      }}
+    });
+    assert.ok(!Object.hasOwn(tree.root.response, 'count'));
+  } finally {
+    vm.$destroy();
+  }
+  receive({count: 42});
+  assert.equal(tree.root.response.count, 42);
 });
 
 test('preserve an existing unbound property when reporting the conflict', () => {

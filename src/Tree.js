@@ -71,9 +71,10 @@ export default class Tree {
 
   get root() {
     if (!this._vue.$data.$root) {
-      this._vue.$data.$root = this._createObject('/');
-      this._fixObject(this._vue.$data.$root);
-      this._completeCreateObject(this._vue.$data.$root);
+      const root = this._createObject('/');
+      this._vue.$data.$root = root;
+      this._fixObject(root);
+      this._completeCreateObject(root);
     }
     return this._vue.$data.$root;
   }
@@ -325,8 +326,8 @@ export default class Tree {
   /**
    * Creates a Truss object and sets all its basic properties: path segment variables, user-defined
    * properties, and computed properties.  The latter two will be enumerable so that Vue will pick
-   * them up and make the reactive, so you should call _completeCreateObject once it's done so and
-   * before any Firebase properties are added.
+   * them up and make them reactive on attachment. Call _fixObject after attachment and
+   * _completeCreateObject after adding the Firebase properties.
    */
   _createObject(path, parent) {
     if (!this._initialized && path !== '/') this.init();
@@ -360,7 +361,32 @@ export default class Tree {
 
   // To be called on the result of _createObject after it's been inserted into the _vue hierarchy
   // and Vue has had a chance to initialize it.
-  _fixObject(object) {
+  _fixObject(object, previousDescriptor, previousValue) {
+    const modelObserved = hasVueObserver(object);
+    const data = object.$data;
+    const dataObserved = data === object ? modelObserved : hasVueObserver(data);
+    if (!modelObserved || !dataObserved) {
+      const parent = object.$parent;
+      const parentData = parent ? parent.$data : this._vue.$data;
+      const kind = modelObserved ? 'model data' : 'model';
+      const error = new Error(`Unobserved ${kind} at ${object.$path}`);
+      error.extra = {firetrussBinding: {
+        modelObserved, dataObserved, parentDataObserved: hasVueObserver(parentData),
+        observingNewObjects: isObservingNewObjects()
+      }};
+
+      // A retry must create a fresh model. Preserve the original binding if we replaced a scalar.
+      if (!parent) {
+        parentData.$root = undefined;
+      } else if (previousDescriptor) {
+        Object.defineProperty(parentData, object.$key, previousDescriptor);
+        this._setFirebaseProperty(parent, object.$key, previousValue);
+      } else {
+        Vue.delete(parentData, object.$key);
+      }
+      this._destroyObject(object);
+      throw error;
+    }
     for (const name of Object.getOwnPropertyNames(object)) {
       const descriptor = Object.getOwnPropertyDescriptor(object, name);
       if (descriptor.configurable && descriptor.enumerable) {
@@ -452,10 +478,11 @@ export default class Tree {
       // Need to pre-set the property, so that if the child object attempts to watch any of its own
       // properties while being created the $$touchThis method has something to add a dependency on
       // as the object's own properties won't be made reactive until *after* it's been created.
-      this._setFirebaseProperty(parent, key, null);
+      const previousValue = object;
+      const previousDescriptor = this._setFirebaseProperty(parent, key, null);
       object = this._createObject(path, parent);
       this._setFirebaseProperty(parent, key, object, object.$hidden);
-      this._fixObject(object);
+      this._fixObject(object, previousDescriptor, previousValue);
       createdObjects.push(object);
       objectCreated = true;
     }
@@ -621,9 +648,10 @@ export default class Tree {
     return descriptor;
   }
 
+  // Returns the previous descriptor, if any, so model attachment can restore it on failure.
   _setFirebaseProperty(object, key, value, hidden) {
     const data = Object.hasOwn(object, '$data') ? object.$data : object;
-    let descriptor = this._getFirebasePropertyDescriptor(object, data, key);
+    const descriptor = this._getFirebasePropertyDescriptor(object, data, key);
     if (descriptor) {
       if (hidden) {
         // Redefine property as hidden after it's been created, since we usually don't know whether
@@ -633,19 +661,20 @@ export default class Tree {
           get: descriptor.get, set: descriptor.set, configurable: true, enumerable: false
         });
       }
-      if (data[key] === value) return;
+      if (data[key] === value) return descriptor;
       this._firebasePropertyEditAllowed = true;
       data[key] = value;
       this._firebasePropertyEditAllowed = false;
     } else {
       Vue.set(data, key, value);
-      descriptor = Object.getOwnPropertyDescriptor(data, key);
-      checkFirebasePropertyBinding(object, data, key, descriptor, true);
+      const binding = Object.getOwnPropertyDescriptor(data, key);
+      checkFirebasePropertyBinding(object, data, key, binding, true);
       Object.defineProperty(data, key, {
-        get: descriptor.get, set: this._overwriteFirebaseProperty.bind(this, descriptor, key),
+        get: binding.get, set: this._overwriteFirebaseProperty.bind(this, binding, key),
         configurable: true, enumerable: !hidden
       });
     }
+    return descriptor;
   }
 
   _overwriteFirebaseProperty(descriptor, key, newValue) {
@@ -671,6 +700,18 @@ export default class Tree {
 }
 
 
+function hasVueObserver(object) {
+  return !!object.__ob__ && object.__ob__.value === object;
+}
+
+// Probe on the error path only. Vue may have skipped a particular model even when it can
+// observe a new object now.
+function isObservingNewObjects() {
+  const probe = {};
+  Vue.util.defineReactive({}, 'child', probe);
+  return hasVueObserver(probe);
+}
+
 // Vue.set falls back to a plain assignment when the containing object isn't observed.
 function checkFirebasePropertyBinding(object, data, key, descriptor, afterVueSet) {
   if (descriptor && descriptor.get && descriptor.set) return;
@@ -678,15 +719,11 @@ function checkFirebasePropertyBinding(object, data, key, descriptor, afterVueSet
     // This key was absent before Vue.set. Don't leave a writable Firebase field behind.
     delete data[key];
   }
-  // Probe on the error path only. A model may have missed observation earlier, or Vue may
-  // still be skipping observation of new objects right now.
-  const probe = {};
-  Vue.util.defineReactive({}, 'child', probe);
   const error = new Error(`Unbound property at ${object.$path}: ${key}`);
   error.extra = {firetrussBinding: {
-    afterVueSet, dataObserved: !!data.__ob__,
-    parentDataObserved: !!(object.$parent && object.$parent.$data.__ob__),
-    observingNewObjects: !!probe.__ob__, propertyExists: !!descriptor,
+    afterVueSet, dataObserved: hasVueObserver(data),
+    parentDataObserved: !!(object.$parent && hasVueObserver(object.$parent.$data)),
+    observingNewObjects: isObservingNewObjects(), propertyExists: !!descriptor,
     hasGetter: !!(descriptor && descriptor.get), hasSetter: !!(descriptor && descriptor.set)
   }};
   throw error;
