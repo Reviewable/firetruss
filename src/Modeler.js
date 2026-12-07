@@ -218,17 +218,7 @@ class Value {
   }
 
   $emit(event, ...args) {
-    if (_.has(this, '$$hooks')) {
-      // Some callbacks remove themselves from the array, so clone it before iterating.
-      _.forEach(_.clone(this.$$hooks[event]), callback => {
-        if (callback.$once && callback.$once[event]) {
-          callback.$once[event] -= 1;
-          this.$off(event, callback);
-        }
-        callback(...args);
-      });
-    }
-    return this;
+    return emitEvent(this, event, args);
   }
 
   get $$hooks() {
@@ -237,6 +227,25 @@ class Value {
     });
     return this.$$hooks;
   }
+}
+
+function emitEvent(object, event, args, onError) {
+  if (Object.hasOwn(object, '$$hooks')) {
+    // Some callbacks remove themselves from the array, so clone it before iterating.
+    _.forEach(_.clone(object.$$hooks[event]), callback => {
+      if (callback.$once && callback.$once[event]) {
+        callback.$once[event] -= 1;
+        object.$off(event, callback);
+      }
+      try {
+        callback(...args);
+      } catch (error) {
+        if (!onError) throw error;
+        onError(error);
+      }
+    });
+  }
+  return object;
 }
 
 copyPrototype(BaseValue, Value);
@@ -439,9 +448,14 @@ export default class Modeler {
         }
       }
 
+      const previousProperties = creatingObjectProperties;
+      let object;
       creatingObjectProperties = properties;
-      const object = new mount.Class();
-      creatingObjectProperties = null;
+      try {
+        object = new mount.Class();
+      } finally {
+        creatingObjectProperties = previousProperties;
+      }
 
       if (mount.keysUnsafe) {
         properties.$data = {value: Object.create(null), configurable: true, enumerable: true};
@@ -455,7 +469,13 @@ export default class Modeler {
 
       return object;
     } catch (e) {
-      e.extra = _.assign({mount, properties, className: mount.Class && mount.Class.name}, e.extra);
+      try {
+        e.extra = _.assign({
+          mount, properties, className: mount.Class && mount.Class.name
+        }, e.extra);
+      } catch {
+        // Preserve the original exception if it can't carry diagnostics.
+      }
       throw e;
     }
   }
@@ -556,6 +576,18 @@ export default class Modeler {
   destroyObject(object) {
     Object.defineProperty(
       object, '$destroyed', {value: true, enumerable: false, configurable: false});
+  }
+
+  discardObject(object, onError) {
+    if (object.$destroyed) return;
+    try {
+      this.destroyObject(object);
+    } catch (error) {
+      onError(error);
+    }
+    // An incomplete model may lack the properties required by its lifecycle methods. Run its
+    // registered cleanup callbacks even if one of them fails.
+    emitEvent(object, 'hook:destroyed', [], onError);
   }
 
   emitLifecycleHook(object, hook) {

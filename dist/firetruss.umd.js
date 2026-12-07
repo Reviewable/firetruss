@@ -1990,17 +1990,7 @@
     }
 
     $emit(event, ...args) {
-      if (___default.default.has(this, '$$hooks')) {
-        // Some callbacks remove themselves from the array, so clone it before iterating.
-        ___default.default.forEach(___default.default.clone(this.$$hooks[event]), callback => {
-          if (callback.$once && callback.$once[event]) {
-            callback.$once[event] -= 1;
-            this.$off(event, callback);
-          }
-          callback(...args);
-        });
-      }
-      return this;
+      return emitEvent(this, event, args);
     }
 
     get $$hooks() {
@@ -2009,6 +1999,25 @@
       });
       return this.$$hooks;
     }
+  }
+
+  function emitEvent(object, event, args, onError) {
+    if (Object.hasOwn(object, '$$hooks')) {
+      // Some callbacks remove themselves from the array, so clone it before iterating.
+      ___default.default.forEach(___default.default.clone(object.$$hooks[event]), callback => {
+        if (callback.$once && callback.$once[event]) {
+          callback.$once[event] -= 1;
+          object.$off(event, callback);
+        }
+        try {
+          callback(...args);
+        } catch (error) {
+          if (!onError) throw error;
+          onError(error);
+        }
+      });
+    }
+    return object;
   }
 
   copyPrototype(BaseValue, Value);
@@ -2211,9 +2220,14 @@
           }
         }
 
+        const previousProperties = creatingObjectProperties;
+        let object;
         creatingObjectProperties = properties;
-        const object = new mount.Class();
-        creatingObjectProperties = null;
+        try {
+          object = new mount.Class();
+        } finally {
+          creatingObjectProperties = previousProperties;
+        }
 
         if (mount.keysUnsafe) {
           properties.$data = {value: Object.create(null), configurable: true, enumerable: true};
@@ -2227,7 +2241,13 @@
 
         return object;
       } catch (e) {
-        e.extra = ___default.default.assign({mount, properties, className: mount.Class && mount.Class.name}, e.extra);
+        try {
+          e.extra = ___default.default.assign({
+            mount, properties, className: mount.Class && mount.Class.name
+          }, e.extra);
+        } catch {
+          // Preserve the original exception if it can't carry diagnostics.
+        }
         throw e;
       }
     }
@@ -2328,6 +2348,18 @@
     destroyObject(object) {
       Object.defineProperty(
         object, '$destroyed', {value: true, enumerable: false, configurable: false});
+    }
+
+    discardObject(object, onError) {
+      if (object.$destroyed) return;
+      try {
+        this.destroyObject(object);
+      } catch (error) {
+        onError(error);
+      }
+      // An incomplete model may lack the properties required by its lifecycle methods. Run its
+      // registered cleanup callbacks even if one of them fails.
+      emitEvent(object, 'hook:destroyed', [], onError);
     }
 
     emitLifecycleHook(object, hook) {
@@ -2928,9 +2960,16 @@
     }
 
     _processPendingSnapshots() {
-      for (const callback of this._pendingSnapshotCallbacks) callback();
-      // Property is frozen, so we need to splice to empty the array.
-      this._pendingSnapshotCallbacks.splice(0, Infinity);
+      let processed = 0;
+      try {
+        while (processed < this._pendingSnapshotCallbacks.length) {
+          const callback = this._pendingSnapshotCallbacks[processed++];
+          callback();
+        }
+      } finally {
+        // A failed snapshot must not run again ahead of later updates.
+        this._pendingSnapshotCallbacks.splice(0, processed);
+      }
     }
 
     throttleSnapshots(delay) {
@@ -3022,9 +3061,9 @@
       }
       this._initialized = true;
       this._modeler.init(classes, !this._vue.$data.$root);
-      const createdObjects = [];
-      this._plantPlaceholders(this.root, '/', undefined, createdObjects);
-      for (const object of createdObjects) this._completeCreateObject(object);
+      this._plantModels(attachments => {
+        this._plantPlaceholders(this.root, '/', undefined, attachments);
+      });
     }
 
     destroy() {
@@ -3216,43 +3255,41 @@
     _applyLocalWrite(values, override) {
       // TODO: correctly apply local writes that impact queries.  Currently, a local write will update
       // any objects currently selected by a query, but won't add or remove results.
-      this._writeSerial++;
+      const writeSerial = ++this._writeSerial;
       this._localWriteTimestamp = this._truss.now;
-      const createdObjects = [];
       let numLocal = 0;
-      ___default.default.forEach(values, (value, path) => {
-        const local = this._modeler.isLocal(path, value);
-        if (local) numLocal++;
-        const coupledDescendantPaths =
-          local ? {[path]: true} : this._coupler.findCoupledDescendantPaths(path);
-        if (___default.default.isEmpty(coupledDescendantPaths)) return;
-        const offset = (path === '/' ? 0 : path.length) + 1;
-        for (const descendantPath in coupledDescendantPaths) {
-          const subPath = descendantPath.slice(offset);
-          let subValue = value;
-          if (subPath && value !== null && value !== undefined) {
-            for (const segment of splitPath(subPath)) {
-              subValue = subValue.$data[segment];
-              if (subValue === undefined) break;
+      this._plantModels((attachments, rememberWrite) => {
+        ___default.default.forEach(values, (value, path) => {
+          const local = this._modeler.isLocal(path, value);
+          if (local) numLocal++;
+          const coupledDescendantPaths =
+            local ? {[path]: true} : this._coupler.findCoupledDescendantPaths(path);
+          if (___default.default.isEmpty(coupledDescendantPaths)) return;
+          const offset = (path === '/' ? 0 : path.length) + 1;
+          for (const descendantPath in coupledDescendantPaths) {
+            const subPath = descendantPath.slice(offset);
+            let subValue = value;
+            if (subPath && value !== null && value !== undefined) {
+              for (const segment of splitPath(subPath)) {
+                subValue = subValue.$data[segment];
+                if (subValue === undefined) break;
+              }
             }
+            if (___default.default.isNil(subValue)) {
+              this._prune(descendantPath);
+            } else {
+              const key = ___default.default.last(splitPath(descendantPath));
+              this._plantValue(
+                descendantPath, key, subValue, this._scaffoldAncestors(
+                  descendantPath, false, attachments), false, override, local, attachments);
+            }
+            if (!override && !local) rememberWrite(descendantPath, writeSerial);
           }
-          if (___default.default.isNil(subValue)) {
-            this._prune(descendantPath);
-          } else {
-            const key = ___default.default.last(splitPath(descendantPath));
-            this._plantValue(
-              descendantPath, key, subValue,
-              this._scaffoldAncestors(descendantPath, false, createdObjects), false, override, local,
-              createdObjects
-            );
-          }
-          if (!override && !local) this._localWrites[descendantPath] = this._writeSerial;
+        });
+        if (numLocal && numLocal < ___default.default.size(values)) {
+          throw new Error('Write on a mix of local and remote tree paths.');
         }
       });
-      for (const object of createdObjects) this._completeCreateObject(object);
-      if (numLocal && numLocal < ___default.default.size(values)) {
-        throw new Error('Write on a mix of local and remote tree paths.');
-      }
       return override || !!numLocal;
     }
 
@@ -3272,9 +3309,14 @@
       if (path === '/') properties.$truss = {value: this._truss};
 
       const object = this._modeler.createObject(path, properties);
-      this._modeler.emitLifecycleHook(object, 'beforeCreate');
-      this._defineObjectProperties(object, properties);
-      return object;
+      try {
+        this._modeler.emitLifecycleHook(object, 'beforeCreate');
+        this._defineObjectProperties(object, properties);
+        return object;
+      } catch (error) {
+        this._modeler.discardObject(object, cleanupError => recordCleanupError(error, cleanupError));
+        throw error;
+      }
     }
 
     _defineObjectProperties(object, properties) {
@@ -3311,6 +3353,54 @@
       this._modeler.emitLifecycleHook(object, 'created');
     }
 
+    _plantModels(plant) {
+      const attachments = [];
+      const previousWrites = new Map();
+      // Keep earlier models if a later created hook throws.
+      let completed = 0;
+      try {
+        plant(attachments, (path, writeSerial) => {
+          const previousWrite = this._localWrites[path];
+          if (previousWrite > writeSerial) return;
+          if (!previousWrites.has(path)) previousWrites.set(path, {previousWrite, writeSerial});
+          this._localWrites[path] = writeSerial;
+        });
+        for (; completed < attachments.length; completed++) {
+          this._completeCreateObject(attachments[completed].model);
+        }
+      } catch (error) {
+        const onCleanupError = cleanupError => recordCleanupError(error, cleanupError);
+        // An aborted optimistic write never reaches the worker for acknowledgement.
+        for (const [path, {previousWrite, writeSerial}] of previousWrites) {
+          if (this._localWrites[path] !== writeSerial) continue;
+          if (previousWrite === undefined) delete this._localWrites[path];
+          else this._localWrites[path] = previousWrite;
+        }
+        // Discard children before their parent, including models that never reached created.
+        for (let i = attachments.length - 1; i >= completed; i--) {
+          const {data, key, descriptor, previousValue, model, placeholderGetter} = attachments[i];
+          try {
+            // A lifecycle hook can make a nested write to the same slot.
+            const binding = Object.getOwnPropertyDescriptor(data, key);
+            const currentValue = data[key];
+            if (model && currentValue === model ||
+                currentValue === null && binding && binding.get === placeholderGetter) {
+              if (descriptor) {
+                Object.defineProperty(data, key, descriptor);
+                this._assignFirebaseProperty(data, key, previousValue);
+              } else {
+                Vue__default.default.delete(data, key);
+              }
+            }
+          } catch (cleanupError) {
+            onCleanupError(cleanupError);
+          }
+          if (model) this._modeler.discardObject(model, onCleanupError);
+        }
+        throw error;
+      }
+    }
+
     _destroyObject(object) {
       if (!(object && object.$truss) || object.$destroyed) return;
       this._modeler.emitLifecycleHook(object, 'beforeDestroy');
@@ -3332,19 +3422,19 @@
         if (snap.writeSerial >= writeSerial) delete this._localWrites[path];
       });
       if (snap.exists) {
-        const createdObjects = [];
-        const parent = this._scaffoldAncestors(snap.path, true, createdObjects);
-        if (parent) {
-          this._plantValue(
-            snap.path, snap.key, snap.value, parent, true, false, false, createdObjects);
-        }
-        for (const object of createdObjects) this._completeCreateObject(object);
+        this._plantModels(attachments => {
+          const parent = this._scaffoldAncestors(snap.path, true, attachments);
+          if (parent) {
+            this._plantValue(
+              snap.path, snap.key, snap.value, parent, true, false, false, attachments);
+          }
+        });
       } else {
         this._prune(snap.path, null, true);
       }
     }
 
-    _scaffoldAncestors(path, remoteWrite, createdObjects) {
+    _scaffoldAncestors(path, remoteWrite, attachments) {
       let object;
       const segments = ___default.default.dropRight(splitPath(path, true));
       let ancestorPath = '/';
@@ -3357,7 +3447,7 @@
           if (remoteWrite && this._localWrites[ancestorPath]) return;
         } else {
           child = this._plantValue(
-            ancestorPath, key, {}, object, remoteWrite, false, false, createdObjects);
+            ancestorPath, key, {}, object, remoteWrite, false, false, attachments);
           if (!child) return;
         }
         object = child;
@@ -3365,7 +3455,7 @@
       return object;
     }
 
-    _plantValue(path, key, value, parent, remoteWrite, override, local, createdObjects) {
+    _plantValue(path, key, value, parent, remoteWrite, override, local, attachments) {
       if (remoteWrite && ___default.default.isNil(value)) {
         throw new Error(`Snapshot includes invalid value at ${path}: ${value}`);
       }
@@ -3386,11 +3476,22 @@
         // Need to pre-set the property, so that if the child object attempts to watch any of its own
         // properties while being created the $$touchThis method has something to add a dependency on
         // as the object's own properties won't be made reactive until *after* it's been created.
-        this._setFirebaseProperty(parent, key, null);
+        const data = parent.$data;
+        const descriptor = Object.getOwnPropertyDescriptor(data, key);
+        const attachment = {
+          data, key, descriptor, previousValue: object, model: undefined, placeholderGetter: undefined
+        };
+        attachments.push(attachment);
+        try {
+          this._setFirebaseProperty(parent, key, null);
+        } finally {
+          const binding = Object.getOwnPropertyDescriptor(data, key);
+          attachment.placeholderGetter = binding && binding.get;
+        }
         object = this._createObject(path, parent);
+        attachment.model = object;
         this._setFirebaseProperty(parent, key, object, object.$hidden);
         this._fixObject(object);
-        createdObjects.push(object);
         objectCreated = true;
       }
       if (override) {
@@ -3403,15 +3504,15 @@
       // optimize updates when parts of a complex model are broken out into hidden sub-models, and
       // shouldn't risk being overwritten by actual Firebase data since that will rarely (never?) be
       // hidden.
-      if (objectCreated) this._plantPlaceholders(object, path, true, createdObjects);
+      if (objectCreated) this._plantPlaceholders(object, path, true, attachments);
       ___default.default.forEach(value, (item, escapedChildKey) => {
         this._plantValue(
           joinPath(path, escapedChildKey), unescapeKey(escapedChildKey), item, object, remoteWrite,
-          override, local, createdObjects
+          override, local, attachments
         );
       });
       if (objectCreated) {
-        this._plantPlaceholders(object, path, false, createdObjects);
+        this._plantPlaceholders(object, path, false, attachments);
       } else {
         ___default.default.forEach(object.$data, (item, childKey) => {
           const escapedChildKey = escapeKey(childKey);
@@ -3423,14 +3524,14 @@
       return object;
     }
 
-    _plantPlaceholders(object, path, hidden, createdObjects) {
+    _plantPlaceholders(object, path, hidden, attachments) {
       this._modeler.forEachPlaceholderChild(path, mount => {
         if (hidden !== undefined && hidden !== !!mount.hidden) return;
         const key = unescapeKey(mount.escapedKey);
         if (!Object.hasOwn(object.$data, key)) {
           this._plantValue(
             joinPath(path, mount.escapedKey), key, mount.placeholder, object, false, false, false,
-            createdObjects);
+            attachments);
         }
       });
     }
@@ -3570,9 +3671,7 @@
           });
         }
         if (data[key] === value) return;
-        this._firebasePropertyEditAllowed = true;
-        data[key] = value;
-        this._firebasePropertyEditAllowed = false;
+        this._assignFirebaseProperty(data, key, value);
       } else {
         Vue__default.default.set(data, key, value);
         descriptor = Object.getOwnPropertyDescriptor(data, key);
@@ -3580,6 +3679,16 @@
           get: descriptor.get, set: this._overwriteFirebaseProperty.bind(this, descriptor, key),
           configurable: true, enumerable: !hidden
         });
+      }
+    }
+
+    _assignFirebaseProperty(data, key, value) {
+      const previousEditAllowed = this._firebasePropertyEditAllowed;
+      this._firebasePropertyEditAllowed = true;
+      try {
+        data[key] = value;
+      } finally {
+        this._firebasePropertyEditAllowed = previousEditAllowed;
       }
     }
 
@@ -3605,6 +3714,16 @@
     }
   }
 
+
+  function recordCleanupError(error, cleanupError) {
+    try {
+      error.extra = error.extra || {};
+      (error.extra.firetrussCleanupErrors || (error.extra.firetrussCleanupErrors = []))
+        .push(cleanupError);
+    } catch {
+      // A non-extensible error or a primitive must still propagate.
+    }
+  }
 
   function checkUpdateHasOnlyDescendantsWithNoOverlap(rootPath, values) {
     // First, check all paths for correctness and absolutize them, since there could be a mix of

@@ -441,9 +441,16 @@ export default class Coupler {
   }
 
   _processPendingSnapshots() {
-    for (const callback of this._pendingSnapshotCallbacks) callback();
-    // Property is frozen, so we need to splice to empty the array.
-    this._pendingSnapshotCallbacks.splice(0, Infinity);
+    let processed = 0;
+    try {
+      while (processed < this._pendingSnapshotCallbacks.length) {
+        const callback = this._pendingSnapshotCallbacks[processed++];
+        callback();
+      }
+    } finally {
+      // A failed snapshot must not run again ahead of later updates.
+      this._pendingSnapshotCallbacks.splice(0, processed);
+    }
   }
 
   throttleSnapshots(delay) {
