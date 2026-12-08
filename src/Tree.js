@@ -337,10 +337,18 @@ export default class Tree {
     };
     if (path === '/') properties.$truss = {value: this._truss};
 
-    const object = this._modeler.createObject(path, properties);
-    this._modeler.emitLifecycleHook(object, 'beforeCreate');
-    this._defineObjectProperties(object, properties);
-    return object;
+    try {
+      const object = this._modeler.createObject(path, properties);
+      this._modeler.emitLifecycleHook(object, 'beforeCreate');
+      this._defineObjectProperties(object, properties);
+      return object;
+    } catch (error) {
+      // Keep the fatal report independent of how the caller handles the thrown value.
+      const fatal = new Error(`Failed to create Firetruss model at ${path}`, {cause: error});
+      if (typeof reportError === 'undefined') queueMicrotask(() => {throw fatal;});
+      else reportError(fatal);
+      throw error;
+    }
   }
 
   _defineObjectProperties(object, properties) {

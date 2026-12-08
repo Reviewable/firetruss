@@ -1,6 +1,9 @@
 import {afterEach, beforeEach, mock, test} from 'node:test';
 import assert from 'node:assert/strict';
 
+/* global globalThis */
+
+import Reference from './Reference.js';
 import Tree, {
   checkUpdateHasOnlyDescendantsWithNoOverlap, relativizePaths, toFirebaseJson
 } from './Tree.js';
@@ -121,6 +124,49 @@ test('plantValue', () => {
   assert.deepEqual(toFirebaseJson(tree.root), {foo: {bar: 'x'}});
   tree._plantValue('/foo', 'foo', {bar: {qux: 'y'}}, tree.root, false, false, false, []);
   assert.deepEqual(toFirebaseJson(tree.root), {foo: {bar: {qux: 'y'}}});
+});
+
+test('model construction is reported as fatal even when the caller catches it', t => {
+  const report = mock.fn();
+  const originalReport = Object.getOwnPropertyDescriptor(globalThis, 'reportError');
+  Object.defineProperty(globalThis, 'reportError', {configurable: true, value: report});
+  t.after(() => {
+    if (originalReport) Object.defineProperty(globalThis, 'reportError', originalReport);
+    else delete globalThis.reportError;
+  });
+  const failure = new Error('Canceled');
+  const hookFailure = Object.freeze(new Error('beforeCreate failed'));
+
+  class Model {
+    static get $trussMount() {return {path: '/model', local: true, placeholder: false};}
+  }
+  class ThrowsInConstructor extends Model {
+    constructor() {
+      super();
+      throw failure;
+    }
+  }
+  class ThrowsInBeforeCreate extends Model {
+    beforeCreate() {throw hookFailure;}
+  }
+
+  for (const [ModelClass, expected] of [
+    [ThrowsInConstructor, failure], [ThrowsInBeforeCreate, hookFailure]
+  ]) {
+    const tree = new Tree(context.truss, context.rootUrl, context.bridge, context.dispatcher);
+    try {
+      tree.init([ModelClass]);
+      const ref = new Reference(tree, '/model');
+      assert.throws(() => ref.set({child: true}), error => error === expected);
+    } finally {
+      tree.destroy();
+    }
+  }
+  assert.equal(report.mock.callCount(), 2);
+  for (const [index, {arguments: [fatal]}] of report.mock.calls.entries()) {
+    assert.match(fatal.message, /Failed to create Firetruss model at \/model/);
+    assert.equal(fatal.cause, [failure, hookFailure][index]);
+  }
 });
 
 test('prune', () => {
