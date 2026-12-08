@@ -207,22 +207,24 @@ test('Vue observation failures are reported as fatal for root and child models',
   assert.throws(() => {childTree.root.model = null;}, {trussCode: 'firebase_overwrite'});
 });
 
-test('a nested construction failure is reported once as it propagates', t => {
+test('a caught nested constructor failure still reports a fatal error', async t => {
   const report = mockFatalReport(t);
   const tree = new Tree(context.truss, context.rootUrl, context.bridge, context.dispatcher);
   t.after(() => tree.destroy());
   const failure = new Error('inner constructor failed');
+  const inner = new Reference(tree, '/inner');
   class Outer {
     static get $trussMount() {return {path: '/outer', local: true, placeholder: false};}
-    constructor() {new Reference(tree, '/inner').set({child: true});}
+    constructor() {
+      assert.throws(() => inner.set({child: true}), error => error === failure);
+    }
   }
   class Inner {
     static get $trussMount() {return {path: '/inner', local: true, placeholder: false};}
     constructor() {throw failure;}
   }
   tree.init([Outer, Inner]);
-  assert.throws(
-    () => new Reference(tree, '/outer').set({child: true}), error => error === failure);
+  await new Reference(tree, '/outer').set({child: true});
   assert.equal(report.mock.callCount(), 1);
   const [fatal] = report.mock.calls[0].arguments;
   assert.equal(fatal.message, 'Failed to create Firetruss model at /inner');
