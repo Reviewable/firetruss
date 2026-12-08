@@ -2203,9 +2203,14 @@ class Modeler {
         }
       }
 
+      const previousProperties = creatingObjectProperties;
+      let object;
       creatingObjectProperties = properties;
-      const object = new mount.Class();
-      creatingObjectProperties = null;
+      try {
+        object = new mount.Class();
+      } finally {
+        creatingObjectProperties = previousProperties;
+      }
 
       if (mount.keysUnsafe) {
         properties.$data = {value: Object.create(null), configurable: true, enumerable: true};
@@ -2219,7 +2224,13 @@ class Modeler {
 
       return object;
     } catch (e) {
-      e.extra = _.assign({mount, properties, className: mount.Class && mount.Class.name}, e.extra);
+      try {
+        e.extra = _.assign({
+          mount, properties, className: mount.Class && mount.Class.name
+        }, e.extra);
+      } catch {
+        // The thrown value may not accept diagnostic context.
+      }
       throw e;
     }
   }
@@ -3263,10 +3274,18 @@ class Tree {
     };
     if (path === '/') properties.$truss = {value: this._truss};
 
-    const object = this._modeler.createObject(path, properties);
-    this._modeler.emitLifecycleHook(object, 'beforeCreate');
-    this._defineObjectProperties(object, properties);
-    return object;
+    try {
+      const object = this._modeler.createObject(path, properties);
+      this._modeler.emitLifecycleHook(object, 'beforeCreate');
+      this._defineObjectProperties(object, properties);
+      return object;
+    } catch (error) {
+      // Keep the fatal report independent of how the caller handles the thrown value.
+      const fatal = new Error(`Failed to create Firetruss model at ${path}`, {cause: error});
+      if (typeof reportError === 'undefined') queueMicrotask(() => {throw fatal;});
+      else reportError(fatal);
+      throw error;
+    }
   }
 
   _defineObjectProperties(object, properties) {

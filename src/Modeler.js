@@ -439,9 +439,14 @@ export default class Modeler {
         }
       }
 
+      const previousProperties = creatingObjectProperties;
+      let object;
       creatingObjectProperties = properties;
-      const object = new mount.Class();
-      creatingObjectProperties = null;
+      try {
+        object = new mount.Class();
+      } finally {
+        creatingObjectProperties = previousProperties;
+      }
 
       if (mount.keysUnsafe) {
         properties.$data = {value: Object.create(null), configurable: true, enumerable: true};
@@ -455,7 +460,13 @@ export default class Modeler {
 
       return object;
     } catch (e) {
-      e.extra = _.assign({mount, properties, className: mount.Class && mount.Class.name}, e.extra);
+      try {
+        e.extra = _.assign({
+          mount, properties, className: mount.Class && mount.Class.name
+        }, e.extra);
+      } catch {
+        // The thrown value may not accept diagnostic context.
+      }
       throw e;
     }
   }
