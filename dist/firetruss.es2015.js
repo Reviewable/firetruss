@@ -2957,10 +2957,6 @@ class Coupler {
   }
 }
 
-const reportedCreationErrors = new Set();
-let modelCreationDepth = 0;
-
-
 class Transaction {
   constructor(ref) {
     this._ref = ref;
@@ -3294,7 +3290,6 @@ class Tree {
   }
 
   _createAndAttachObject(path, parent, key) {
-    modelCreationDepth++;
     try {
       if (parent) {
         // A constructor's $$touchThis needs a reactive slot to watch before the model is observed.
@@ -3306,14 +3301,11 @@ class Tree {
       this._fixObject(object);
       return object;
     } catch (error) {
-      // A nested construction may already have reported the error before rethrowing it.
-      if (!reportedCreationErrors.has(error)) {
-        reportedCreationErrors.add(error);
-        reportFatalCreationError(path, error);
-      }
+      // Report even if the caller handles the throw, including another constructor.
+      const fatal = new Error(`Failed to create Firetruss model at ${path}`, {cause: error});
+      if (typeof reportError === 'undefined') queueMicrotask(() => {throw fatal;});
+      else reportError(fatal);
       throw error;
-    } finally {
-      if (--modelCreationDepth === 0 && reportedCreationErrors.size) reportedCreationErrors.clear();
     }
   }
 
@@ -3643,13 +3635,6 @@ class Tree {
   }
 }
 
-
-function reportFatalCreationError(path, error) {
-  // Keep the fatal report independent of how the caller handles the thrown value.
-  const fatal = new Error(`Failed to create Firetruss model at ${path}`, {cause: error});
-  if (typeof reportError === 'undefined') queueMicrotask(() => {throw fatal;});
-  else reportError(fatal);
-}
 
 function checkUpdateHasOnlyDescendantsWithNoOverlap(rootPath, values) {
   // First, check all paths for correctness and absolutize them, since there could be a mix of
