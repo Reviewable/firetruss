@@ -235,10 +235,10 @@ export default class Bridge {
     this._send({msg: 'onAuth', url: rootUrl, callbackId: authCallbackId});
   }
 
-  _authCallback(server, auth, authSerial) {
+  _authCallback(server, auth, authSerial, authRequestId) {
     server.auth = auth;
     server.authSerial = authSerial;
-    for (const listener of server.authListeners) listener(auth, authSerial);
+    for (const listener of server.authListeners) listener(auth, authSerial, authRequestId);
   }
 
   onAuth(rootUrl, callback, context) {
@@ -264,20 +264,20 @@ export default class Bridge {
     return this._servers[rootUrl].auth;
   }
 
-  authWithCustomToken(url, authToken) {
-    return this._send({msg: 'authWithCustomToken', url, authToken});
+  authWithCustomToken(url, authToken, authRequestId) {
+    return this._send({msg: 'authWithCustomToken', url, authToken, authRequestId});
   }
 
-  authAnonymously(url) {
-    return this._send({msg: 'authAnonymously', url});
+  authAnonymously(url, authRequestId) {
+    return this._send({msg: 'authAnonymously', url, authRequestId});
   }
 
   unauthIfCurrent(url, authSerial) {
     return this._send({msg: 'unauthIfCurrent', url, authSerial});
   }
 
-  unauth(url) {
-    return this._send({msg: 'unauth', url});
+  unauth(url, authRequestId) {
+    return this._send({msg: 'unauth', url, authRequestId});
   }
 
   set(url, value, writeSerial) {return this._send({msg: 'set', url, value, writeSerial});}
