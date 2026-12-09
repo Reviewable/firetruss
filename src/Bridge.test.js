@@ -33,6 +33,11 @@ test('a version below the minimum is rejected', async () => {
   assert.match(rejection, /^Incompatible Firetruss worker version: 3\.9\.9 /);
 });
 
+test('requires a worker that supports conditional sign-out', async () => {
+  assert.match(await checkVersion('4.1.4'), /4\.2\.0 or better required/);
+  assert.equal(await checkVersion('4.2.0'), 'accepted');
+});
+
 test('a mismatched major version is rejected', async () => {
   assert.match(await checkVersion('5.0.0'), /^Incompatible Firetruss worker version: 5\.0\.0 /);
 });

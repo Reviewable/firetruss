@@ -1,10 +1,8 @@
 import {unescapeKey} from './utils/paths.js';
 import _ from 'lodash';
 
-// 4.1.2 is the first worker that delivers auth results in the order Firebase reported them, which
-// the serialized certifications in `MetaTree` rely on to tell a call's own answer from a background
-// change.
-const MIN_WORKER_VERSION = '4.1.2';
+// Older workers cannot condition a rejection on the auth state reported to this port.
+const MIN_WORKER_VERSION = '4.2.0';
 
 
 // Whether a worker at `version` satisfies `minimum`:  the major versions must match precisely, and
@@ -237,9 +235,10 @@ export default class Bridge {
     this._send({msg: 'onAuth', url: rootUrl, callbackId: authCallbackId});
   }
 
-  _authCallback(server, auth) {
+  _authCallback(server, auth, authSerial) {
     server.auth = auth;
-    for (const listener of server.authListeners) listener(auth);
+    server.authSerial = authSerial;
+    for (const listener of server.authListeners) listener(auth, authSerial);
   }
 
   onAuth(rootUrl, callback, context) {
@@ -247,7 +246,7 @@ export default class Bridge {
     listener.callback = callback;
     listener.context = context;
     this._servers[rootUrl].authListeners.push(listener);
-    listener(this.getAuth(rootUrl));
+    listener(this.getAuth(rootUrl), this._servers[rootUrl].authSerial);
   }
 
   offAuth(rootUrl, callback, context) {
@@ -271,6 +270,10 @@ export default class Bridge {
 
   authAnonymously(url) {
     return this._send({msg: 'authAnonymously', url});
+  }
+
+  unauthIfCurrent(url, authSerial) {
+    return this._send({msg: 'unauthIfCurrent', url, authSerial});
   }
 
   unauth(url) {

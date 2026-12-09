@@ -176,10 +176,8 @@
     return matcher;
   }
 
-  // 4.1.2 is the first worker that delivers auth results in the order Firebase reported them, which
-  // the serialized certifications in `MetaTree` rely on to tell a call's own answer from a background
-  // change.
-  const MIN_WORKER_VERSION = '4.1.2';
+  // Older workers cannot condition a rejection on the auth state reported to this port.
+  const MIN_WORKER_VERSION = '4.2.0';
 
 
   // Whether a worker at `version` satisfies `minimum`:  the major versions must match precisely, and
@@ -412,9 +410,10 @@
       this._send({msg: 'onAuth', url: rootUrl, callbackId: authCallbackId});
     }
 
-    _authCallback(server, auth) {
+    _authCallback(server, auth, authSerial) {
       server.auth = auth;
-      for (const listener of server.authListeners) listener(auth);
+      server.authSerial = authSerial;
+      for (const listener of server.authListeners) listener(auth, authSerial);
     }
 
     onAuth(rootUrl, callback, context) {
@@ -422,7 +421,7 @@
       listener.callback = callback;
       listener.context = context;
       this._servers[rootUrl].authListeners.push(listener);
-      listener(this.getAuth(rootUrl));
+      listener(this.getAuth(rootUrl), this._servers[rootUrl].authSerial);
     }
 
     offAuth(rootUrl, callback, context) {
@@ -446,6 +445,10 @@
 
     authAnonymously(url) {
       return this._send({msg: 'authAnonymously', url});
+    }
+
+    unauthIfCurrent(url, authSerial) {
+      return this._send({msg: 'unauthIfCurrent', url, authSerial});
     }
 
     unauth(url) {
@@ -1653,7 +1656,7 @@
         .then(() => this._settleOwnedCertifications(collector));
     }
 
-    _handleAuthChange(user) {
+    _handleAuthChange(user, authSerial) {
       const supersededChange = !this._auth.initialAuthChangeReceived && this._auth.callIssued;
       if (user !== undefined) this._auth.initialAuthChangeReceived = true;
       if (supersededChange) return;
@@ -1674,7 +1677,7 @@
       const promise = this._enqueueCertification(
         () => {
           if (this.root.user === user) return false;
-          return this._certify(user);
+          return this._certify(user, authSerial);
         },
         collector ? error => {
           if (!collector.failure) collector.failure = error;
@@ -1689,7 +1692,7 @@
     // acted on, so a rejecting handler can't race another handler's asynchronous key setup.  A
     // rejected user is never published:  it's signed out from within this turn instead, so that the
     // sign-out doesn't queue behind the certification that asked for it.
-    _certify(user) {
+    _certify(user, authSerial) {
       // Recorded by the executor rather than read off the operation's result, so that the decision
       // survives a failure in the `certify` hooks that run after it.  An `onAfter` that throws must
       // not leave a rejected candidate signed in at the worker:  the sign-out is what keeps Firebase
@@ -1711,14 +1714,14 @@
         },
         {onOperation: operation => {certifying = operation;}}
       ).then(
-        published => refuses() ? this._signOutRejected() : published,
+        published => refuses() ? this._signOutRejected(authSerial) : published,
         // A hook failure still has to clear out a candidate that was refused, whether the executor
         // got to record that or a sibling handler failed before it ran:  leaving the worker signed in
         // as a user the app refused desyncs it from the client with nothing to detect it.  The
         // sign-out reports its own failure if it has one, and otherwise the hook error stands.
         error => {
           if (!refuses()) return Promise.reject(error);
-          return this._signOut().then(() => Promise.reject(error));
+          return this._clearRejectedUser(authSerial).then(() => Promise.reject(error));
         }
       );
     }
@@ -1735,24 +1738,40 @@
 
     // Clears out a rejected candidate and reports the rejection.  A failure of the sign-out is the
     // more urgent one, so it's let through in place of the rejection.
-    _signOutRejected() {
-      return this._signOut().then(() => {
+    _signOutRejected(authSerial) {
+      return this._clearRejectedUser(authSerial).then(() => {
         const error = new Error('Authentication rejected');
         error.code = AUTH_REJECTED;
         return Promise.reject(error);
       });
     }
 
-    // The guts of `unauthenticate()`, usable from inside a certification turn.  The whole flow is
-    // wrapped in an `auth/unauthenticate` operation, null certification included, so that every
+    // A delayed refusal must not tear down another tab's newer session or run the local sign-out
+    // hooks that release its shared encryption key. Only the worker can decide which user it holds.
+    async _clearRejectedUser(authSerial) {
+      const signOut = async () => this._bridge.unauthIfCurrent(this._rootUrl, authSerial);
+      let attempt = signOut();
+      if (await attempt.catch(___default.default.constant(true)) === false) return;
+      // Successful sign-outs still certify null. Route failures through the usual sign-out hooks,
+      // issuing a fresh conditional request only if a hook retries a failed worker operation.
+      return this._dispatcher.execute(
+        'auth', 'unauthenticate', new Reference(this._tree, '/'), undefined, async () => {
+          if (!attempt) attempt = signOut();
+          const signedOut = await attempt.catch(error => {
+            attempt = undefined;
+            throw error;
+          });
+          if (signedOut) await this._certify(null);
+        }
+      );
+    }
+
+    // An explicit logout wraps the whole flow in an `auth/unauthenticate` operation, including
+    // the null certification, so that every
     // logout failure reaches an `onFailure` with `op.method === 'unauthenticate'` even when the
     // enclosing authentication error is caught.
-    // `certifyNull` is how the pre-emptive null certification is scheduled.  A public logout queues
-    // it with the bridge's own certifications, so a callback arriving while its hooks run can't
-    // certify and republish the user whose key the cleanup is releasing.  Cleanup for a refused
-    // candidate passes the default instead:  it already owns the turn, and queueing would deadlock
-    // behind itself.
-    _signOut(collect = run => run(), certifyNull = user => this._certify(user)) {
+    // Queue the pre-emptive null certification with the bridge's own certifications.
+    _signOut(collect, certifyNull) {
       return this._dispatcher.execute(
         'auth', 'unauthenticate', new Reference(this._tree, '/'), undefined, () => {
           // Signal the user change to null pre-emptively.  This is what the Firebase SDK does as

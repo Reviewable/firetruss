@@ -11,7 +11,7 @@ import MetaTree, {AUTH_REJECTED} from './MetaTree.js';
 // which is how a call's own certification result gets separated from later background ones.
 function createMetaTree(
     {unauth, withholdAuth, reportSignOut, reportSignIn, authResults = {}} = {}) {
-  let handleAuthChange;
+  let handleAuthChange, serial = 0;
   const unauthCalls = [];
   const authCalls = [];
   // Every bridge request in order, so a test can assert how they interleave.
@@ -27,7 +27,7 @@ function createMetaTree(
     // The worker reports the auth change its request caused before resolving the request, since
     // Firebase notifies its listeners before settling the call and the worker preserves that order.
     const reported = reportSignIn ?
-      Promise.resolve(handleAuthChange(user)).catch(_.noop) : Promise.resolve();
+      Promise.resolve(handleAuthChange(user, ++serial)).catch(_.noop) : Promise.resolve();
     return reported.then(() => user);
   };
   const bridge = {
@@ -45,13 +45,18 @@ function createMetaTree(
       }
       return result;
     },
+    unauthIfCurrent: async (url, expected) => {
+      if (expected !== serial) return false;
+      await bridge.unauth(url);
+      return true;
+    },
     authWithCustomToken: (rootUrl, token) => authenticate(token),
     authAnonymously: () => authenticate(undefined)
   };
   const dispatcher = new Dispatcher(bridge);
   const metaTree = new MetaTree('https://example.firebaseio.com', {}, bridge, dispatcher);
   return {
-    deliver: user => handleAuthChange(user),
+    deliver: user => handleAuthChange(user, ++serial),
     dispatcher, metaTree, unauthCalls, authCalls, requests,
     resolveAuth: (token, user) => {
       const resolve = pendingAuth.get(token);
@@ -190,6 +195,32 @@ test('a certify onBefore rejects its user by returning false', async () => {
   assert.equal(error.code, 'AUTH_REJECTED');
   assert.equal(metaTree.root.user, null, 'published a rejected user');
   assert.equal(unauthCalls.length, 1, 'never signed the worker out');
+});
+
+test('a delayed refusal skips sign-out hooks and preserves the replacement sign-in', async () => {
+  const {deliver, dispatcher, metaTree, unauthCalls} = createMetaTree();
+  await deliver(null);
+  let release;
+  let started;
+  const entered = new Promise(resolve => {started = resolve;});
+  const gate = new Promise(resolve => {release = resolve;});
+  const logouts = [];
+  dispatcher.intercept('certify', {onBefore: async op => {
+    if (op.operand && op.operand.claims.signInId === 'first') {
+      started();
+      await gate;
+      return false;
+    }
+  }});
+  dispatcher.intercept('unauthenticate', {onBefore: () => {logouts.push(true);}});
+  const refused = settle(deliver({uid: 'same', claims: {signInId: 'first'}}));
+  await entered;
+  const replacement = deliver({uid: 'same', claims: {signInId: 'second'}});
+  release();
+  assert.equal((await refused).code, AUTH_REJECTED);
+  await replacement;
+  assert.equal(metaTree.root.user.claims.signInId, 'second');
+  assert.deepEqual([logouts, unauthCalls], [[], []]);
 });
 
 test('a rejection decided after an await still blocks publication', async () => {
