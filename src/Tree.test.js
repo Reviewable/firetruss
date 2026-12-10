@@ -231,6 +231,57 @@ test('a caught nested constructor failure still reports a fatal error', async t 
   assert.equal(fatal.cause, failure);
 });
 
+test('nested beforeCreate uses the inner model reference', async t => {
+  const report = mockFatalReport(t);
+  const truss = {};
+  const tree = new Tree(truss, context.rootUrl, context.bridge, context.dispatcher);
+  truss._tree = tree;
+  t.after(() => tree.destroy());
+  const outer = new Reference(tree, '/outer');
+  const inner = new Reference(tree, '/inner');
+
+  class Outer {
+    static get $trussMount() {return {path: '/outer', local: true, placeholder: false};}
+    constructor() {
+      inner.set({x: 1});
+      this.pathAfterInner = this.$path;
+    }
+  }
+  class Inner {
+    static get $trussMount() {return {path: '/inner', local: true, placeholder: false};}
+    beforeCreate() {this.initialRef = this.$ref;}
+  }
+  tree.init([Outer, Inner]);
+  await outer.set({x: 2});
+  assert.equal(outer.value.pathAfterInner, '/outer');
+  assert.equal(inner.value.initialRef.path, '/inner');
+  await inner.value.$set({x: 3});
+  assert.equal(inner.value.x, 3);
+  assert.equal(outer.value.x, 2);
+  assert.equal(report.mock.callCount(), 0);
+});
+
+test('a created hook that interrupts initialization reports a fatal error', t => {
+  const report = mockFatalReport(t);
+  const tree = new Tree(context.truss, context.rootUrl, context.bridge, context.dispatcher);
+  t.after(() => tree.destroy());
+  const failure = new Error('created failed');
+  class Model {
+    static get $trussMount() {return {path: '/model', local: true, placeholder: false};}
+    get doubled() {return this.x * 2;}
+    created() {throw failure;}
+  }
+  tree.init([Model]);
+  const ref = new Reference(tree, '/model');
+  assert.throws(() => ref.set({x: 2}), error => error === failure);
+  assert.equal(ref.value.x, 2);
+  assert.equal(ref.value.doubled, undefined);
+  assert.equal(report.mock.callCount(), 1);
+  const [fatal] = report.mock.calls[0].arguments;
+  assert.equal(fatal.message, 'Failed to create Firetruss model at /model');
+  assert.equal(fatal.cause, failure);
+});
+
 test('prune', () => {
   const tree = context.tree;
 

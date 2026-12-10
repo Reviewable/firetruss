@@ -335,10 +335,8 @@ export default class Tree {
     };
     if (path === '/') properties.$truss = {value: this._truss};
 
-    const object = this._modeler.createObject(path, properties);
-    this._modeler.emitLifecycleHook(object, 'beforeCreate');
-    this._defineObjectProperties(object, properties);
-    return object;
+    return this._modeler.createObject(
+      path, properties, (object, descriptors) => this._defineObjectProperties(object, descriptors));
   }
 
   _createAndAttachObject(path, parent, key) {
@@ -353,10 +351,7 @@ export default class Tree {
       this._fixObject(object);
       return object;
     } catch (error) {
-      // Report even if the caller handles the throw, including another constructor.
-      const fatal = new Error(`Failed to create Firetruss model at ${path}`, {cause: error});
-      if (typeof reportError === 'undefined') queueMicrotask(() => {throw fatal;});
-      else reportError(fatal);
+      reportFatalCreationError(path, error);
       throw error;
     }
   }
@@ -392,7 +387,13 @@ export default class Tree {
   // To be called on the result of _createObject after _fixObject, and after any additional Firebase
   // properties have been set, to run initializers.
   _completeCreateObject(object) {
-    this._modeler.emitLifecycleHook(object, 'created');
+    try {
+      this._modeler.emitLifecycleHook(object, 'created');
+    } catch (error) {
+      // The model is attached, but a throw can skip its computed watchers and later initializers.
+      reportFatalCreationError(object.$path, error);
+      throw error;
+    }
   }
 
   _destroyObject(object) {
@@ -687,6 +688,13 @@ export default class Tree {
   }
 }
 
+
+function reportFatalCreationError(path, error) {
+  // Report even if the caller handles the throw, including another constructor.
+  const fatal = new Error(`Failed to create Firetruss model at ${path}`, {cause: error});
+  if (typeof reportError === 'undefined') queueMicrotask(() => {throw fatal;});
+  else reportError(fatal);
+}
 
 export function checkUpdateHasOnlyDescendantsWithNoOverlap(rootPath, values) {
   // First, check all paths for correctness and absolutize them, since there could be a mix of

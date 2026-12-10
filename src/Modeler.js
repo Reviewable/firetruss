@@ -17,9 +17,8 @@ const UNSUPPORTED_LIFECYCLE_HOOKS =
 
 const LAST_COMPUTED_VALUE = Symbol('last-computed-value');
 
-// Holds properties that we're going to set on a model object that's being created right now as soon
-// as it's been created, but that we'd like to be accessible in the constructor.  The object
-// prototype's getters will pick those up until they get overridden in the instance.
+// The current model's properties are available through prototype getters during construction and
+// beforeCreate, until the descriptors are installed on the instance.
 let creatingObjectProperties;
 
 let currentPropertyFrozen;
@@ -429,8 +428,9 @@ export default class Modeler {
    * properties, and computed properties.  The latter two will be enumerable so that Vue will pick
    * them up and make the reactive.
    */
-  createObject(path, properties) {
+  createObject(path, properties, defineProperties) {
     const mount = this._getMount(path) || {Class: Value};
+    const previousProperties = creatingObjectProperties;
     try {
       if (mount.matcher) {
         const match = mount.matcher.match(path);
@@ -439,14 +439,8 @@ export default class Modeler {
         }
       }
 
-      const previousProperties = creatingObjectProperties;
-      let object;
       creatingObjectProperties = properties;
-      try {
-        object = new mount.Class();
-      } finally {
-        creatingObjectProperties = previousProperties;
-      }
+      const object = new mount.Class();
 
       if (mount.keysUnsafe) {
         properties.$data = {value: Object.create(null), configurable: true, enumerable: true};
@@ -458,6 +452,8 @@ export default class Modeler {
         });
       }
 
+      this.emitLifecycleHook(object, 'beforeCreate');
+      defineProperties(object, properties);
       return object;
     } catch (e) {
       try {
@@ -468,6 +464,8 @@ export default class Modeler {
         // The thrown value may not accept diagnostic context.
       }
       throw e;
+    } finally {
+      creatingObjectProperties = previousProperties;
     }
   }
 
