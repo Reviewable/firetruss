@@ -32,8 +32,7 @@ export default class MetaTree {
 
     this._auth = {
       // Set once the app has issued an auth call of its own, so that the bridge's initial auth
-      // change callback can be ignored as superseded.  A counter isn't needed:  client calls are
-      // fully serialized below, and callbacks are assigned to whichever call is outstanding.
+      // change callback can be ignored if a client call has already superseded it.
       callIssued: false,
       initialAuthChangeReceived: false,
       // Certifications are serialized on this promise, in the order the bridge delivers them.
@@ -45,9 +44,8 @@ export default class MetaTree {
       callPromise: Promise.resolve(),
       // The collector of the client-issued call whose request is currently in flight, if any:
       // calls are serialized, so there's at most one.  It gathers the failures of the
-      // certifications delivered while that request was outstanding, so that the call reports its
-      // own failure rather than a predecessor's or a later background one.  The certification queue
-      // always recovers from a failure, so one bad certification can't wedge those behind it.
+      // certifications the worker attributes to that request. A background failure cannot fail
+      // the call or wedge the certifications behind it.
       collector: undefined
     };
 
@@ -70,9 +68,9 @@ export default class MetaTree {
   authenticate(token) {
     return this._runAuthCall(collect => this._dispatcher.execute(
       'auth', 'authenticate', new Reference(this._tree, '/'), token, () => collect(
-        () => token ?
-          this._bridge.authWithCustomToken(this._rootUrl, token) :
-          this._bridge.authAnonymously(this._rootUrl)
+        requestId => token ?
+          this._bridge.authWithCustomToken(this._rootUrl, token, requestId) :
+          this._bridge.authAnonymously(this._rootUrl, requestId)
       )
     ));
   }
@@ -83,12 +81,9 @@ export default class MetaTree {
         collect, user => this._enqueueCertification(() => this._certify(user), _.noop)));
   }
 
-  // Runs a client-issued auth call with exclusive ownership of the certification queue.  Calls are
-  // serialized over their whole operation, since the bridge can deliver a callback and resolve the
-  // call's RPC in the same batch, so which of the two a change belongs to is only decidable from
-  // the order they arrive in;  the worker guarantees that order from 4.1.2 on, which is what
-  // `MIN_WORKER_VERSION` enforces.  Nested calls are not supported;  a `certify` interceptor that
-  // needs to reject its user returns `false` instead of signing out itself.
+  // Serialize this client's auth calls through their interceptors and certifications. The worker
+  // identifies callbacks from each request and sends them before its response. A certify
+  // interceptor rejects its user by returning false. Nested auth calls would wait on themselves.
   _runAuthCall(run) {
     this._auth.callIssued = true;
     const previousCall = this._auth.callPromise;
@@ -104,10 +99,8 @@ export default class MetaTree {
   // would orphan them, letting a stale certification publish after a newer callback was already
   // discarded as a duplicate against a root it hadn't updated yet.
   //
-  // A call owns the auth changes delivered between its request going out and that request settling.
-  // Both edges are the request's own, which is what makes them meaningful:  a change delivered
-  // before the request existed can't answer it, and one delivered after the response can't have
-  // been provoked by it either.  Anything outside that interval is background work.
+  // A call owns only notifications tagged by the worker with its current request ID. Other
+  // ports' notifications can arrive while this port's request is still waiting in the worker.
   _startAuthCall(run) {
     const collector = {failure: undefined, owned: []};
     // The collected failure is reported from inside the executor, so the enclosing operation sees
@@ -120,11 +113,12 @@ export default class MetaTree {
     // Until a request goes out no callback can be its answer, which is why the collector opens only
     // once the drain is done.
     const collect = issueRpc => this._settleChangePromise().then(() => {
+      collector.requestId = _.uniqueId('auth');
       this._auth.collector = collector;
       // The attempt concludes either way once the request settles, but its own failure outranks a
       // certification failure it provoked: a forced sign-out that couldn't reach the bridge matters
       // more than the rejection that caused it.
-      return Promise.resolve().then(issueRpc).then(
+      return Promise.resolve().then(() => issueRpc(collector.requestId)).then(
         result => this._concludeAttempt(collector).then(() => result),
         error => this._concludeAttempt(collector).catch(_.noop).then(() => Promise.reject(error))
       );
@@ -168,8 +162,9 @@ export default class MetaTree {
       .then(() => this._settleOwnedCertifications(collector));
   }
 
-  _handleAuthChange(user) {
-    const supersededChange = !this._auth.initialAuthChangeReceived && this._auth.callIssued;
+  _handleAuthChange(user, authSerial, authRequestId) {
+    const supersededChange = !authRequestId && !this._auth.initialAuthChangeReceived &&
+      this._auth.callIssued;
     if (user !== undefined) this._auth.initialAuthChangeReceived = true;
     if (supersededChange) return;
     // Serialize certifications.  The bridge doesn't await our auth listeners, so consecutive
@@ -177,19 +172,14 @@ export default class MetaTree {
     // publish while an earlier one is still in its own onBefore, letting the two land out of
     // order.  The duplicate-user check has to wait for our turn too, or a change queued behind a
     // pending one would be discarded by comparing against a root the queue hasn't updated yet.
-    // Attributed as it's delivered, not when its turn comes up:  ownership is about whether this
-    // change arrived while a request was in flight, and by the time the turn runs that request may
-    // have settled and handed the window to somebody else.  A certification running before a
-    // request went out, or after its response arrived, is background work and belongs to no call.
-    const collector = this._auth.collector;
-    // The failure goes to the call that owns this change, if any, so that the call can report it.
-    // The first failure stands:  everything in the window was provoked by that one request, so a
-    // later success says nothing about an earlier failure, and the sign-out clearing a rejected
-    // candidate must not bury the rejection that asked for it.
+    // Capture ownership before queueing the certification. A background change still goes
+    // through its interceptors, but only the originating request should report its failure.
+    const pending = this._auth.collector;
+    const collector = pending && pending.requestId === authRequestId ? pending : undefined;
     const promise = this._enqueueCertification(
       () => {
         if (this.root.user === user) return false;
-        return this._certify(user);
+        return this._certify(user, authSerial);
       },
       collector ? error => {
         if (!collector.failure) collector.failure = error;
@@ -204,7 +194,7 @@ export default class MetaTree {
   // acted on, so a rejecting handler can't race another handler's asynchronous key setup.  A
   // rejected user is never published:  it's signed out from within this turn instead, so that the
   // sign-out doesn't queue behind the certification that asked for it.
-  _certify(user) {
+  _certify(user, authSerial) {
     // Recorded by the executor rather than read off the operation's result, so that the decision
     // survives a failure in the `certify` hooks that run after it.  An `onAfter` that throws must
     // not leave a rejected candidate signed in at the worker:  the sign-out is what keeps Firebase
@@ -226,14 +216,14 @@ export default class MetaTree {
       },
       {onOperation: operation => {certifying = operation;}}
     ).then(
-      published => refuses() ? this._signOutRejected() : published,
+      published => refuses() ? this._signOutRejected(authSerial) : published,
       // A hook failure still has to clear out a candidate that was refused, whether the executor
       // got to record that or a sibling handler failed before it ran:  leaving the worker signed in
       // as a user the app refused desyncs it from the client with nothing to detect it.  The
       // sign-out reports its own failure if it has one, and otherwise the hook error stands.
       error => {
         if (!refuses()) return Promise.reject(error);
-        return this._signOut().then(() => Promise.reject(error));
+        return this._clearRejectedUser(authSerial).then(() => Promise.reject(error));
       }
     );
   }
@@ -250,24 +240,42 @@ export default class MetaTree {
 
   // Clears out a rejected candidate and reports the rejection.  A failure of the sign-out is the
   // more urgent one, so it's let through in place of the rejection.
-  _signOutRejected() {
-    return this._signOut().then(() => {
+  _signOutRejected(authSerial) {
+    return this._clearRejectedUser(authSerial).then(() => {
       const error = new Error('Authentication rejected');
       error.code = AUTH_REJECTED;
       return Promise.reject(error);
     });
   }
 
-  // The guts of `unauthenticate()`, usable from inside a certification turn.  The whole flow is
-  // wrapped in an `auth/unauthenticate` operation, null certification included, so that every
-  // logout failure reaches an `onFailure` with `op.method === 'unauthenticate'` even when the
-  // enclosing authentication error is caught.
-  // `certifyNull` is how the pre-emptive null certification is scheduled.  A public logout queues
-  // it with the bridge's own certifications, so a callback arriving while its hooks run can't
-  // certify and republish the user whose key the cleanup is releasing.  Cleanup for a refused
-  // candidate passes the default instead:  it already owns the turn, and queueing would deadlock
-  // behind itself.
-  _signOut(collect = run => run(), certifyNull = user => this._certify(user)) {
+  // The worker decides whether the refused sign-in is still current. A replacement may sign in
+  // after that decision, so an interceptor releasing a shared resource must guard the release
+  // where the resource lives.
+  async _clearRejectedUser(authSerial) {
+    const signOut = async () => this._bridge.unauthIfCurrent(this._rootUrl, authSerial);
+    let attempt = signOut();
+    const outcome = await attempt.catch(_.noop);
+    if (outcome === 'superseded') return;
+    // A sibling interceptor could have installed a key after another port signed out. The queued
+    // null callback can be a duplicate of our published state because we never published the user.
+    if (outcome === 'already-signed-out') return this._certify(null);
+    // Successful sign-outs still certify null. Route failures through the usual sign-out hooks,
+    // issuing a fresh conditional request only if a hook retries a failed worker operation.
+    return this._dispatcher.execute(
+      'auth', 'unauthenticate', new Reference(this._tree, '/'), undefined, async () => {
+        if (!attempt) attempt = signOut();
+        const result = await attempt.catch(error => {
+          attempt = undefined;
+          throw error;
+        });
+        if (result !== 'superseded') await this._certify(null);
+      }
+    );
+  }
+
+  // An explicit logout includes its queued null certification in the unauthenticate operation.
+  // Its onFailure handlers therefore see a logout failure even if the caller catches the error.
+  _signOut(collect, certifyNull) {
     return this._dispatcher.execute(
       'auth', 'unauthenticate', new Reference(this._tree, '/'), undefined, () => {
         // Signal the user change to null pre-emptively.  This is what the Firebase SDK does as
@@ -279,7 +287,7 @@ export default class MetaTree {
         // Only the bridge request is wrapped:  this certification can wait on its own interceptors,
         // and a callback arriving during that wait predates the request, so it's background work
         // rather than this call's result.
-        return certifyNull(null).then(() => collect(() => this._bridge.unauth(this._rootUrl)));
+        return certifyNull(null).then(() => collect(id => this._bridge.unauth(this._rootUrl, id)));
       }
     );
   }

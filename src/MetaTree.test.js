@@ -11,7 +11,7 @@ import MetaTree, {AUTH_REJECTED} from './MetaTree.js';
 // which is how a call's own certification result gets separated from later background ones.
 function createMetaTree(
     {unauth, withholdAuth, reportSignOut, reportSignIn, authResults = {}} = {}) {
-  let handleAuthChange;
+  let handleAuthChange, requestId, currentUser, serial = 0;
   const unauthCalls = [];
   const authCalls = [];
   // Every bridge request in order, so a test can assert how they interleave.
@@ -19,15 +19,17 @@ function createMetaTree(
   const pendingAuth = new Map();
   // The worker resolves an auth request with the user it signed in (`userToJson(result.user)`), so
   // the stub does too:  a call uses that to know an auth change answering it is on its way.
-  const authenticate = token => {
+  const authenticate = (token, id) => {
+    requestId = id;
     authCalls.push(token);
     requests.push('authenticate');
     if (withholdAuth) return new Promise(resolve => {pendingAuth.set(token, resolve);});
     const user = _.isFunction(authResults) ? authResults(authCalls.length) : authResults[token];
     // The worker reports the auth change its request caused before resolving the request, since
     // Firebase notifies its listeners before settling the call and the worker preserves that order.
+    if (reportSignIn) currentUser = user;
     const reported = reportSignIn ?
-      Promise.resolve(handleAuthChange(user)).catch(_.noop) : Promise.resolve();
+      Promise.resolve(handleAuthChange(user, ++serial, id)).catch(_.noop) : Promise.resolve();
     return reported.then(() => user);
   };
   const bridge = {
@@ -35,23 +37,34 @@ function createMetaTree(
     trackServer: () => undefined,
     on: () => undefined,
     off: () => undefined,
-    unauth: () => {
+    unauth: (url, id) => {
+      requestId = id;
       unauthCalls.push(true);
       requests.push('unauth');
       const result = unauth ? unauth() : Promise.resolve();
       // The worker reports the resulting sign-out, like the real one does.
       if (reportSignOut) {
-        result.then(() => Promise.resolve(handleAuthChange(null)).catch(_.noop), _.noop);
+        result.then(
+          () => Promise.resolve(handleAuthChange(null, ++serial, id)).catch(_.noop), _.noop);
       }
       return result;
     },
-    authWithCustomToken: (rootUrl, token) => authenticate(token),
-    authAnonymously: () => authenticate(undefined)
+    unauthIfCurrent: async (url, expected) => {
+      if (currentUser === null) return 'already-signed-out';
+      if (expected !== serial) return 'superseded';
+      await bridge.unauth(url);
+      return 'signed-out';
+    },
+    authWithCustomToken: (rootUrl, token, id) => authenticate(token, id),
+    authAnonymously: (rootUrl, id) => authenticate(undefined, id)
   };
   const dispatcher = new Dispatcher(bridge);
   const metaTree = new MetaTree('https://example.firebaseio.com', {}, bridge, dispatcher);
   return {
-    deliver: user => handleAuthChange(user),
+    deliver: (user, own = true) => {
+      currentUser = user;
+      return handleAuthChange(user, ++serial, own ? requestId : undefined);
+    },
     dispatcher, metaTree, unauthCalls, authCalls, requests,
     resolveAuth: (token, user) => {
       const resolve = pendingAuth.get(token);
@@ -190,6 +203,74 @@ test('a certify onBefore rejects its user by returning false', async () => {
   assert.equal(error.code, 'AUTH_REJECTED');
   assert.equal(metaTree.root.user, null, 'published a rejected user');
   assert.equal(unauthCalls.length, 1, 'never signed the worker out');
+});
+
+test('a delayed refusal skips sign-out hooks and preserves the replacement sign-in', async () => {
+  const {deliver, dispatcher, metaTree, unauthCalls} = createMetaTree();
+  await deliver(null);
+  let release;
+  let started;
+  const entered = new Promise(resolve => {started = resolve;});
+  const gate = new Promise(resolve => {release = resolve;});
+  const logouts = [];
+  dispatcher.intercept('certify', {onBefore: async op => {
+    if (op.operand && op.operand.claims.signInId === 'first') {
+      started();
+      await gate;
+      return false;
+    }
+  }});
+  dispatcher.intercept('unauthenticate', {onBefore: () => {logouts.push(true);}});
+  const refused = settle(deliver({uid: 'same', claims: {signInId: 'first'}}));
+  await entered;
+  const replacement = deliver({uid: 'same', claims: {signInId: 'second'}});
+  release();
+  assert.equal((await refused).code, AUTH_REJECTED);
+  await replacement;
+  assert.equal(metaTree.root.user.claims.signInId, 'second');
+  assert.deepEqual([logouts, unauthCalls], [[], []]);
+});
+
+test('a queued sign-in succeeds after refusing a foreign identity', async () => {
+  const {deliver, dispatcher, metaTree, resolveAuth} = createMetaTree({withholdAuth: true});
+  await deliver(null);
+  dispatcher.intercept('certify', {
+    onBefore: op => op.operand && op.operand.uid === 'alice' ? false : undefined
+  });
+  const login = metaTree.authenticate('bob');
+  await drain();
+  const refused = settle(deliver({uid: 'alice'}, false));
+  const bob = {uid: 'bob'};
+  const accepted = deliver(bob);
+  resolveAuth('bob', bob);
+  assert.equal((await refused).code, AUTH_REJECTED);
+  await accepted;
+  assert.equal(await login, bob);
+  assert.equal(metaTree.root.userid, 'bob');
+});
+
+test('a refusal unwinds a sibling installation after a remote sign-out', async () => {
+  const {deliver, dispatcher, unauthCalls} = createMetaTree();
+  await deliver(null);
+  let release, key;
+  const gate = new Promise(resolve => {release = resolve;});
+  dispatcher.intercept('certify', {onBefore: op => op.operand ? false : undefined});
+  dispatcher.intercept('certify', {
+    onBefore: async op => {
+      if (!op.operand) return;
+      await gate;
+      key = op.operand.uid;
+    },
+    onAfter: op => {if (!op.operand) key = null;}
+  });
+  const refused = settle(deliver({uid: 'alice'}));
+  await drain();
+  const signedOut = deliver(null, false);
+  release();
+  assert.equal((await refused).code, AUTH_REJECTED);
+  await signedOut;
+  assert.equal(key, null);
+  assert.deepEqual(unauthCalls, []);
 });
 
 test('a rejection decided after an await still blocks publication', async () => {
