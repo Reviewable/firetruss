@@ -2188,13 +2188,15 @@ class Modeler {
       injectedPathVariables.set(Class.prototype, injectedVariables);
     }
     _(allVariables).uniq().forEach(variable => {
-      const getter = () => {
-        return creatingObjectProperties ?
-          creatingObjectProperties[variable] && creatingObjectProperties[variable].value :
-          undefined;
+      const descriptor = {
+        get() {
+          if (!creatingObjectProperties || Object.hasOwn(this, '$path')) return;
+          const property = creatingObjectProperties[variable];
+          return property && property.value;
+        }
       };
-      Object.defineProperty(Class.prototype, variable, {get: getter});
-      injectedVariables.set(variable, getter);
+      Object.defineProperty(Class.prototype, variable, descriptor);
+      injectedVariables.set(variable, descriptor.get);
     });
   }
 

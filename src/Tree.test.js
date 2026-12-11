@@ -261,6 +261,34 @@ test('nested beforeCreate uses the inner model reference', async t => {
   assert.equal(report.mock.callCount(), 0);
 });
 
+test('beforeCreate leaves mount variables absent on other models', async t => {
+  const tree = new Tree(context.truss, context.rootUrl, context.bridge, context.dispatcher);
+  t.after(() => tree.destroy());
+  const inner = new Reference(tree, '/inner');
+  const outer = new Reference(tree, '/outer/abc');
+
+  class Model {
+    static get $trussMount() {
+      return [
+        {path: '/inner', local: true, placeholder: false}, {path: '/outer/$id', local: true}
+      ];
+    }
+
+    constructor() {this.idInConstructor = this.$id;}
+
+    beforeCreate() {
+      this.idInHook = this.$id;
+      if (this.$path === '/outer/abc') this.innerIdInHook = inner.value.$id;
+    }
+  }
+  tree.init([Model]);
+  await inner.set({x: 1});
+  await outer.set({x: 2});
+  assert.equal(outer.value.idInConstructor, 'abc');
+  assert.equal(outer.value.idInHook, 'abc');
+  assert.equal(outer.value.innerIdInHook, undefined);
+});
+
 test('a created hook that interrupts initialization reports a fatal error', t => {
   const report = mockFatalReport(t);
   const tree = new Tree(context.truss, context.rootUrl, context.bridge, context.dispatcher);
