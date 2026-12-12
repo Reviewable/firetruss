@@ -71,9 +71,8 @@ export default class Tree {
 
   get root() {
     if (!this._vue.$data.$root) {
-      this._vue.$data.$root = this._createObject('/');
-      this._fixObject(this._vue.$data.$root);
-      this._completeCreateObject(this._vue.$data.$root);
+      const root = this._createAndAttachObject('/');
+      this._completeCreateObject(root);
     }
     return this._vue.$data.$root;
   }
@@ -324,9 +323,8 @@ export default class Tree {
 
   /**
    * Creates a Truss object and sets all its basic properties: path segment variables, user-defined
-   * properties, and computed properties.  The latter two will be enumerable so that Vue will pick
-   * them up and make the reactive, so you should call _completeCreateObject once it's done so and
-   * before any Firebase properties are added.
+   * properties, and computed properties.  The latter two are enumerable so Vue can make them
+   * reactive on attachment.
    */
   _createObject(path, parent) {
     if (!this._initialized && path !== '/') this.init();
@@ -337,10 +335,25 @@ export default class Tree {
     };
     if (path === '/') properties.$truss = {value: this._truss};
 
-    const object = this._modeler.createObject(path, properties);
-    this._modeler.emitLifecycleHook(object, 'beforeCreate');
-    this._defineObjectProperties(object, properties);
-    return object;
+    return this._modeler.createObject(
+      path, properties, (object, descriptors) => this._defineObjectProperties(object, descriptors));
+  }
+
+  _createAndAttachObject(path, parent, key) {
+    try {
+      if (parent) {
+        // A constructor's $$touchThis needs a reactive slot to watch before the model is observed.
+        this._setFirebaseProperty(parent, key, null);
+      }
+      const object = this._createObject(path, parent);
+      if (parent) this._setFirebaseProperty(parent, key, object, object.$hidden);
+      else this._vue.$data.$root = object;
+      this._fixObject(object);
+      return object;
+    } catch (error) {
+      reportFatalCreationError(path, error);
+      throw error;
+    }
   }
 
   _defineObjectProperties(object, properties) {
@@ -374,7 +387,13 @@ export default class Tree {
   // To be called on the result of _createObject after _fixObject, and after any additional Firebase
   // properties have been set, to run initializers.
   _completeCreateObject(object) {
-    this._modeler.emitLifecycleHook(object, 'created');
+    try {
+      this._modeler.emitLifecycleHook(object, 'created');
+    } catch (error) {
+      // The model is attached, but a throw can skip its computed watchers and later initializers.
+      reportFatalCreationError(object.$path, error);
+      throw error;
+    }
   }
 
   _destroyObject(object) {
@@ -449,13 +468,7 @@ export default class Tree {
     }
     let objectCreated = false;
     if (!_.isObject(object)) {
-      // Need to pre-set the property, so that if the child object attempts to watch any of its own
-      // properties while being created the $$touchThis method has something to add a dependency on
-      // as the object's own properties won't be made reactive until *after* it's been created.
-      this._setFirebaseProperty(parent, key, null);
-      object = this._createObject(path, parent);
-      this._setFirebaseProperty(parent, key, object, object.$hidden);
-      this._fixObject(object);
+      object = this._createAndAttachObject(path, parent, key);
       createdObjects.push(object);
       objectCreated = true;
     }
@@ -636,9 +649,13 @@ export default class Tree {
         });
       }
       if (data[key] === value) return;
+      const previousEditAllowed = this._firebasePropertyEditAllowed;
       this._firebasePropertyEditAllowed = true;
-      data[key] = value;
-      this._firebasePropertyEditAllowed = false;
+      try {
+        data[key] = value;
+      } finally {
+        this._firebasePropertyEditAllowed = previousEditAllowed;
+      }
     } else {
       Vue.set(data, key, value);
       descriptor = Object.getOwnPropertyDescriptor(data, key);
@@ -671,6 +688,13 @@ export default class Tree {
   }
 }
 
+
+function reportFatalCreationError(path, error) {
+  // Report even if the caller handles the throw, including another constructor.
+  const fatal = new Error(`Failed to create Firetruss model at ${path}`, {cause: error});
+  if (typeof reportError === 'undefined') queueMicrotask(() => {throw fatal;});
+  else reportError(fatal);
+}
 
 export function checkUpdateHasOnlyDescendantsWithNoOverlap(rootPath, values) {
   // First, check all paths for correctness and absolutize them, since there could be a mix of
